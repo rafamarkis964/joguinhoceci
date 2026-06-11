@@ -1,0 +1,1433 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>A Jornada da Princesa Cecilia</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: radial-gradient(ellipse at center, #1a1a3e 0%, #0d0d1a 100%);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            font-family: 'Courier New', Courier, monospace;
+            color: white;
+            overflow: hidden;
+        }
+        canvas {
+            image-rendering: pixelated;
+            box-shadow: 0 0 40px rgba(255,182,193,0.3), 0 0 80px rgba(100,50,150,0.2);
+            border: 3px solid #6a4e8a;
+            border-radius: 10px;
+        }
+    </style>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.js"></script>
+</head>
+<body>
+<div id="game-container"></div>
+<script>
+
+// -------------------------------------------------------
+// SKILL CONFIG (NOVA HABILIDADE)
+// -------------------------------------------------------
+const EXPLOSION_CONFIG = {
+    damage: 3,           // Dano causado em cada inimigo
+    radius: 200,         // Raio da explosão em pixels
+    knockbackForce: 400, // Força do empurrão nos inimigos
+    particleQty: 30,     // Quantidade de partículas do efeito visual
+    duration: 600,       // Duração do efeito visual em ms
+    maxUses: 2           // Limite de usos por partida
+};
+
+// -------------------------------------------------------
+// AUDIO HELPERS (OPT #1)
+// -------------------------------------------------------
+function playExplosionSound() {
+    try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(200, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(30, ctx.currentTime + 0.4);
+        gain.gain.setValueAtTime(0.4, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.5);
+        osc.start(ctx.currentTime);
+        osc.stop(ctx.currentTime + 0.5);
+    } catch(e) { /* silent fail */ }
+}
+
+function playAttackSound() {
+    try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(440, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(100, ctx.currentTime + 0.15);
+        gain.gain.setValueAtTime(0.2, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.2);
+        osc.start(ctx.currentTime);
+        osc.stop(ctx.currentTime + 0.2);
+    } catch(e) { /* silent fail */ }
+}
+
+// -------------------------------------------------------
+// SCALE HELPER
+// -------------------------------------------------------
+function calcScale(scene, key, targetW, targetH) {
+    const tex = scene.textures.get(key);
+    if (!tex || tex.key === '__MISSING') return 1;
+    const src = tex.getSourceImage();
+    const sw = src.width  || 32;
+    const sh = src.height || 32;
+    const sx = targetW / sw;
+    const sy = targetH / sh;
+    return Math.min(sx, sy);
+}
+
+// -------------------------------------------------------
+// PLAYER
+// -------------------------------------------------------
+class Player extends Phaser.Physics.Arcade.Sprite {
+    constructor(scene, x, y) {
+        super(scene, x, y, 'cecilia');
+        scene.add.existing(this);
+        scene.physics.add.existing(this);
+        this.setCollideWorldBounds(true);
+
+        const sc = calcScale(scene, 'cecilia', 48, 48);
+        this.setScale(sc);
+
+        const hbW = Math.round(48 * 0.55);
+        const hbH = Math.round(48 * 0.72);
+        this.body.setSize(hbW, hbH);
+        this.body.setOffset(
+            (this.width  - hbW) / 2,
+            (this.height - hbH) / 2 + 4
+        );
+
+        this.speed         = 170;
+        this.health        = scene.registry.get('health') || 5;
+        this.isInvincible  = false;
+        
+        this.keys          = scene.input.keyboard.addKeys('W,A,S,D,SPACE,M'); // Tecla M
+        this.lastAttack    = 0;
+        this.attackCooldown= 1500;
+        this.attackReady   = true;
+        this.facing        = 'down';
+        this.carryingCat   = null;
+
+        // ESTADO DA SKILL DE EXPLOSÃO E EFEITOS
+        this.skillUses = scene.registry.get('skillUses') || 0;
+        this._trailTimer = 0; 
+    }
+
+    update(time) {
+        if (!this.active) return;
+        this.setVelocity(0);
+
+        if (this.keys.A.isDown) {
+            this.setVelocityX(-this.speed); this.facing = 'left'; this.setFlipX(true);
+        } else if (this.keys.D.isDown) {
+            this.setVelocityX(this.speed);  this.facing = 'right'; this.setFlipX(false);
+        }
+        if (this.keys.W.isDown) {
+            this.setVelocityY(-this.speed); this.facing = 'up';
+        } else if (this.keys.S.isDown) {
+            this.setVelocityY(this.speed);  this.facing = 'down';
+        }
+
+        const vx = this.body.velocity.x;
+        const vy = this.body.velocity.y;
+        if (vx !== 0 && vy !== 0) {
+            const norm = Math.SQRT2;
+            this.setVelocity(vx / norm, vy / norm);
+        }
+
+        // RASTRO DE ESTRELINHAS
+        const moving = (this.body.velocity.x !== 0 || this.body.velocity.y !== 0);
+        if (moving) {
+            this._trailTimer++;
+            if (this._trailTimer >= 4) {
+                this._trailTimer = 0;
+                spawnStarTrail(this.scene, this.x, this.y + 10);
+            }
+        } else {
+            this._trailTimer = 0;
+        }
+
+        if (Phaser.Input.Keyboard.JustDown(this.keys.SPACE)) {
+            if (this.attackReady) {
+                this.doAttack();
+                this.attackReady = false;
+                this.lastAttack  = time;
+                this.scene.events.emit('attackUsed', this.attackCooldown);
+            } else {
+                this.scene.events.emit('attackNotReady');
+            }
+        }
+
+        if (!this.attackReady && time >= this.lastAttack + this.attackCooldown) {
+            this.attackReady = true;
+            this.scene.events.emit('attackReady');
+        }
+
+        // SKILL DE EXPLOSÃO (tecla M com limite de 2 usos)
+        if (Phaser.Input.Keyboard.JustDown(this.keys.M) && this.skillUses < EXPLOSION_CONFIG.maxUses) {
+            this.doExplosion();
+            this.skillUses++;
+            this.scene.registry.set('skillUses', this.skillUses);
+            this.scene.events.emit('skillExplosionUsed', this.skillUses);
+        }
+
+        if (this.carryingCat && this.carryingCat.active) {
+            this.carryingCat.setPosition(this.x, this.y - 28);
+        }
+    }
+
+    doAttack() {
+        playAttackSound();
+        let ox = 0, oy = 0;
+        const r = 46;
+        if (this.facing === 'left')  ox = -r;
+        if (this.facing === 'right') ox =  r;
+        if (this.facing === 'up')    oy = -r;
+        if (this.facing === 'down')  oy =  r;
+
+        let hitbox = this.scene.add.rectangle(this.x + ox, this.y + oy, 54, 54, 0xffd700, 0.6);
+        this.scene.physics.add.existing(hitbox);
+        this.scene.tweens.add({
+            targets: hitbox, scaleX: 1.6, scaleY: 1.6, alpha: 0,
+            duration: 220, onComplete: () => hitbox.destroy()
+        });
+        this.scene.events.emit('playerAttack', hitbox);
+    }
+
+    doExplosion() {
+        playExplosionSound();
+        const cfg = EXPLOSION_CONFIG;
+
+        const ring = this.scene.add.circle(this.x, this.y, 10, 0xff6600, 0.7).setDepth(18);
+        const innerRing = this.scene.add.circle(this.x, this.y, 6, 0xffff00, 0.9).setDepth(19);
+        this.scene.tweens.add({
+            targets: ring,
+            radius: cfg.radius,
+            alpha: 0,
+            duration: cfg.duration,
+            ease: 'Quad.easeOut',
+            onUpdate: () => { ring.setRadius(ring.scaleX * 10); },
+            onComplete: () => ring.destroy()
+        });
+        this.scene.tweens.add({
+            targets: [ring, innerRing],
+            scaleX: cfg.radius / 10,
+            scaleY: cfg.radius / 10,
+            alpha: 0,
+            duration: cfg.duration,
+            ease: 'Quad.easeOut',
+            onComplete: () => { ring.destroy(); innerRing.destroy(); }
+        });
+
+        for (let i = 0; i < cfg.particleQty; i++) {
+            const angle = (i / cfg.particleQty) * Math.PI * 2;
+            const dist = Phaser.Math.Between(30, cfg.radius * 0.85);
+            const size = Phaser.Math.Between(4, 12);
+            const colors = [0xff6600, 0xffaa00, 0xffff00, 0xff3300, 0xffffff];
+            const color = colors[Phaser.Math.Between(0, colors.length - 1)];
+            const p = this.scene.add.circle(
+                this.x + Math.cos(angle) * 10,
+                this.y + Math.sin(angle) * 10,
+                size, color, 1
+            ).setDepth(20);
+            this.scene.tweens.add({
+                targets: p,
+                x: this.x + Math.cos(angle) * dist,
+                y: this.y + Math.sin(angle) * dist,
+                alpha: 0,
+                scaleX: 0.1,
+                scaleY: 0.1,
+                duration: Phaser.Math.Between(cfg.duration * 0.6, cfg.duration * 1.2),
+                ease: 'Quad.easeOut',
+                onComplete: () => p.destroy()
+            });
+        }
+
+        this.scene.cameras.main.flash(150, 255, 150, 50, false);
+        this.scene.cameras.main.shake(200, 0.012);
+
+        this.scene.events.emit('explosionSkill', this.x, this.y, cfg.radius, cfg.damage, cfg.knockbackForce);
+    }
+
+    takeDamage() {
+        if (this.isInvincible) return;
+        this.health -= 1;
+        this.scene.registry.set('health', this.health);
+        this.scene.events.emit('healthChanged');
+        if (this.health <= 0) {
+            this.scene.tweens.killTweensOf(this);
+            this.scene.registry.set('diedInScene', this.scene.scene.key);
+            this.scene.scene.start('GameOverScene');
+        } else {
+            this.isInvincible = true;
+            this.scene.tweens.add({
+                targets: this, alpha: 0.15, yoyo: true, repeat: 6, duration: 90,
+                onComplete: () => { this.setAlpha(1); this.isInvincible = false; }
+            });
+        }
+    }
+}
+
+// -------------------------------------------------------
+// REGULAR ENEMY
+// -------------------------------------------------------
+class Enemy extends Phaser.Physics.Arcade.Sprite {
+    constructor(scene, x, y, hp, speed, tintColor) {
+        super(scene, x, y, 'enemy');
+        scene.add.existing(this);
+        scene.physics.add.existing(this);
+        this.setCollideWorldBounds(true);
+
+        const sc = calcScale(scene, 'enemy', 40, 40);
+        this.setScale(sc);
+
+        const hbW = Math.round(40 * 0.6);
+        const hbH = Math.round(40 * 0.75);
+        this.body.setSize(hbW, hbH);
+        this.body.setOffset((this.width - hbW)/2, (this.height - hbH)/2);
+
+        this.hp    = hp    != null ? hp    : 1;
+        this.maxHp = this.hp;
+        this.speed = speed != null ? speed : 55;
+        this.target= null;
+        if (tintColor) this.setTint(tintColor);
+
+        this.moveEvent = scene.time.addEvent({
+            delay: Phaser.Math.Between(1400, 2600),
+            callback: this.randomMove,
+            callbackScope: this,
+            loop: true
+        });
+    }
+
+    randomMove() {
+        if (!this.active) return;
+        if (!this.target || Phaser.Math.Distance.Between(this.x, this.y, this.target.x, this.target.y) > 240) {
+            const dirs = [[0,-this.speed],[0,this.speed],[-this.speed,0],[this.speed,0]];
+            const d = dirs[Phaser.Math.Between(0,3)];
+            this.setVelocity(d[0], d[1]);
+        }
+    }
+
+    update() {
+        if (!this.active) return;
+        if (this.target && this.target.active &&
+            Phaser.Math.Distance.Between(this.x, this.y, this.target.x, this.target.y) <= 240) {
+            this.scene.physics.moveToObject(this, this.target, this.speed + 18);
+        }
+    }
+
+    takeDamage(amount) {
+        if (!this.active) return;
+        this.hp -= amount;
+        this.scene.tweens.add({
+            targets: this, alpha: 0.15, yoyo: true, duration: 70,
+            onComplete: () => { if (this.active) this.setAlpha(1); }
+        });
+        if (this.hp <= 0) {
+            this.moveEvent.remove();
+            spawnDeathEffect(this.scene, this.x, this.y, 0x44ddff);
+            this.destroy();
+        }
+    }
+}
+
+// -------------------------------------------------------
+// BOSS
+// -------------------------------------------------------
+class BossEnemy extends Phaser.Physics.Arcade.Sprite {
+    constructor(scene, x, y) {
+        super(scene, x, y, 'enemy');
+        scene.add.existing(this);
+        scene.physics.add.existing(this);
+        this.setCollideWorldBounds(true);
+
+        const sc = calcScale(scene, 'enemy', 120, 120);
+        this.setScale(sc);
+        this.setTint(0xff0055);
+
+        this.hp    = 20;
+        this.maxHp = 20;
+        this.speed = 70;
+        this.target= null;
+
+        const hbW = Math.round(120 * 0.55);
+        const hbH = Math.round(120 * 0.70);
+        this.body.setSize(hbW, hbH);
+        this.body.setOffset((this.width - hbW)/2, (this.height - hbH)/2);
+
+        this.hpBarBg = scene.add.rectangle(400, 82, 380, 18, 0x440000).setDepth(25);
+        this.hpBar   = scene.add.rectangle(400 - 190 + 1, 82, 376, 14, 0xff0055).setDepth(26).setOrigin(0, 0.5);
+        this.hpLabel = scene.add.text(400, 64, '👑 REI ALIEN', {
+            fontSize: '16px', fill: '#ff88cc', stroke: '#000', strokeThickness: 3
+        }).setOrigin(0.5).setDepth(26);
+
+        scene.tweens.add({ targets: this, alpha: 0, yoyo: true, repeat: 4, duration: 120 });
+
+        this.actionTimer = scene.time.addEvent({
+            delay: 2800, loop: true,
+            callback: this.chooseAction, callbackScope: this
+        });
+
+        this.bossProjectiles = scene.physics.add.group();
+    }
+
+    chooseAction() {
+        if (!this.active || !this.target) return;
+        const actions = ['charge', 'shoot', 'summon'];
+        const chosen  = actions[Phaser.Math.Between(0, 2)];
+        if (chosen === 'charge')  this.doCharge();
+        if (chosen === 'shoot')   this.doShoot();
+        if (chosen === 'summon')  this.doSummon();
+    }
+
+    doCharge() {
+        if (!this.active || !this.target) return;
+        this.setTint(0xff8800);
+        this.scene.time.delayedCall(400, () => {
+            if (!this.active) return;
+            this.scene.physics.moveToObject(this, this.target, 320);
+            this.scene.time.delayedCall(600, () => {
+                if (this.active) {
+                    this.setVelocity(0);
+                    this.setTint(0xff0055);
+                }
+            });
+        });
+    }
+
+    doShoot() {
+        if (!this.active || !this.target) return;
+        this.setTint(0x00ffff);
+        for (let i = 0; i < 6; i++) {
+            this.scene.time.delayedCall(i * 160, () => {
+                if (!this.active || !this.scene.scene.isActive('Phase3Scene')) return;
+                const angle = Phaser.Math.Angle.Between(this.x, this.y, this.target.x, this.target.y);
+                const spread = (i - 2.5) * 0.22;
+                const vx = Math.cos(angle + spread) * 240;
+                const vy = Math.sin(angle + spread) * 240;
+                const proj = this.scene.add.circle(this.x, this.y, 8, 0x00ffff, 1).setDepth(12);
+                this.scene.physics.add.existing(proj);
+                proj.body.setVelocity(vx, vy);
+                proj.body.allowGravity = false;
+                this.bossProjectiles.add(proj);
+                this.scene.time.delayedCall(2200, () => { if (proj.active) proj.destroy(); });
+            });
+        }
+        this.scene.time.delayedCall(1100, () => { if (this.active) this.setTint(0xff0055); });
+    }
+
+    doSummon() {
+        if (!this.active) return;
+        this.setTint(0xaa00ff);
+        this.scene.events.emit('bossSummon');
+        this.scene.time.delayedCall(700, () => { if (this.active) this.setTint(0xff0055); });
+    }
+
+    takeDamage(amount) {
+        if (!this.active) return;
+        this.hp -= amount;
+        
+        const pct = Math.max(0, Math.min(1, this.hp / this.maxHp));
+        this.hpBar.setScale(pct, 1);
+        if (this.hp <= 4) this.hpBar.setFillStyle(0xff4400);
+
+        this.scene.tweens.add({
+            targets: this, alpha: 0.1, yoyo: true, duration: 60,
+            onComplete: () => { if (this.active) this.setAlpha(1); }
+        });
+
+        if (this.hp <= 0) {
+            const sceneRef = this.scene;
+            this.actionTimer.remove();
+            this.hpBar.destroy();
+            this.hpBarBg.destroy();
+            this.hpLabel.destroy();
+            this.bossProjectiles.destroy(true);
+            spawnDeathEffect(sceneRef, this.x, this.y, 0xff0055, 24);
+            spawnDeathEffect(sceneRef, this.x - 20, this.y, 0xffcc00, 18);
+            this.destroy();
+            sceneRef.events.emit('bossDefeated');
+        }
+    }
+
+    update() {
+        if (!this.active) return;
+        if (this.target && this.target.active) {
+            const dist = Phaser.Math.Distance.Between(this.x, this.y, this.target.x, this.target.y);
+            if (dist > 120 && dist < 600) {
+                this.scene.physics.moveToObject(this, this.target, this.speed);
+            } else if (dist <= 120) {
+                const angle = Phaser.Math.Angle.Between(this.target.x, this.target.y, this.x, this.y);
+                this.setVelocity(Math.cos(angle) * this.speed * 0.8, Math.sin(angle) * this.speed * 0.8);
+            } else {
+                this.setVelocity(0, 0);
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------
+// UTILS E UI (ATAQUE & SKILL)
+// -------------------------------------------------------
+function spawnDeathEffect(scene, x, y, color, qty) {
+    qty = qty || 10;
+    for (let i = 0; i < qty; i++) {
+        const angle = (i / qty) * Math.PI * 2;
+        const speed = Phaser.Math.Between(60, 160);
+        const p = scene.add.circle(x, y, Phaser.Math.Between(3,7), color, 1).setDepth(20);
+        scene.tweens.add({
+            targets: p,
+            x: x + Math.cos(angle) * speed,
+            y: y + Math.sin(angle) * speed,
+            alpha: 0, scaleX: 0.2, scaleY: 0.2,
+            duration: Phaser.Math.Between(350, 600),
+            onComplete: () => p.destroy()
+        });
+    }
+}
+
+function spawnStarTrail(scene, x, y) {
+    const simbolos = ['★', '✦', '·', '✧', '✵'];
+    const simbolo = simbolos[Phaser.Math.Between(0, simbolos.length - 1)];
+    const tamanho = Phaser.Math.Between(9, 16);
+    const cores = ['#ffeeaa', '#ffe4e1', '#ffccff', '#aaddff', '#ffffff'];
+    const cor = cores[Phaser.Math.Between(0, cores.length - 1)];
+
+    const star = scene.add.text(
+        x + Phaser.Math.Between(-8, 8),
+        y + Phaser.Math.Between(-4, 4),
+        simbolo,
+        { fontSize: tamanho + 'px', fill: cor }
+    ).setOrigin(0.5).setDepth(9).setAlpha(0.85);
+
+    scene.tweens.add({
+        targets: star,
+        y: star.y - Phaser.Math.Between(12, 26),
+        alpha: 0,
+        scaleX: 0.2,
+        scaleY: 0.2,
+        duration: Phaser.Math.Between(280, 500),
+        ease: 'Quad.easeOut',
+        onComplete: () => star.destroy()
+    });
+}
+
+function makeAttackUI(scene, yPos) {
+    const BAR_MAX_W = 200;
+    const txt = scene.add.text(400, yPos, '✅ Ataque pronto!', {
+        fontSize: '15px', fill: '#00ff88', stroke: '#000', strokeThickness: 2
+    }).setOrigin(0.5).setDepth(22);
+
+    const barBg = scene.add.rectangle(400, yPos - 14, BAR_MAX_W + 4, 10, 0x333333, 0.8).setDepth(21);
+    const bar = scene.add.rectangle(400 - BAR_MAX_W / 2, yPos - 14, 0, 8, 0xff8800, 1)
+        .setOrigin(0, 0.5).setDepth(22);
+
+    scene.events.on('attackUsed', (cooldownMs) => {
+        txt.setText('⚡ Ataque carregando...');
+        txt.setFill('#ff8800');
+        bar.width = 0;
+        scene.tweens.add({
+            targets: bar,
+            width: BAR_MAX_W,
+            duration: cooldownMs || 1500,
+            ease: 'Linear'
+        });
+    });
+
+    scene.events.on('attackReady', () => {
+        txt.setText('✅ Ataque pronto!');
+        txt.setFill('#00ff88');
+        bar.width = 0;
+        scene.tweens.killTweensOf(bar);
+    });
+
+    scene.events.on('attackNotReady', () => {
+        scene.tweens.add({
+            targets: txt,
+            x: txt.x + 5,
+            yoyo: true,
+            repeat: 2,
+            duration: 40,
+            onComplete: () => { txt.setX(400); }
+        });
+    });
+
+    scene.events.once('shutdown', () => {
+        scene.events.off('attackUsed');
+        scene.events.off('attackReady');
+        scene.events.off('attackNotReady');
+    });
+}
+
+function makeSkillUI(scene, yPos) {
+    const maxUses = EXPLOSION_CONFIG.maxUses;
+    const usesFeitas = scene.registry.get('skillUses') || 0;
+    const restantes = maxUses - usesFeitas;
+
+    const getTextoLabel = (usos) => {
+        const rest = maxUses - usos;
+        if (rest <= 0) return '💥 [M] Esgotada';
+        if (rest === 1) return '💥 [M] 1 uso restante';
+        return `💥 [M] ${rest} usos restantes`;
+    };
+
+    const getCorLabel = (usos) => {
+        const rest = maxUses - usos;
+        if (rest <= 0) return '#666666';
+        if (rest === 1) return '#ffaa00';
+        return '#ff9900';
+    };
+
+    const icon = scene.add.circle(18, yPos, 11,
+        restantes <= 0 ? 0x444444 : (restantes === 1 ? 0xffaa00 : 0xff6600), 1
+    ).setDepth(22);
+
+    const label = scene.add.text(34, yPos, getTextoLabel(usesFeitas), {
+        fontSize: '14px',
+        fill: getCorLabel(usesFeitas),
+        stroke: '#000',
+        strokeThickness: 2
+    }).setOrigin(0, 0.5).setDepth(22);
+
+    if (restantes <= 0) {
+        scene.add.text(18, yPos, '✗', {
+            fontSize: '13px', fill: '#888888'
+        }).setOrigin(0.5).setDepth(23);
+    }
+
+    scene.events.on('skillExplosionUsed', (totalUsos) => {
+        const rest = maxUses - totalUsos;
+        label.setText(getTextoLabel(totalUsos));
+        label.setFill(getCorLabel(totalUsos));
+        if (rest <= 0) {
+            icon.setFillStyle(0x444444);
+            scene.add.text(18, yPos, '✗', {
+                fontSize: '13px', fill: '#888888'
+            }).setOrigin(0.5).setDepth(23);
+        } else if (rest === 1) {
+            icon.setFillStyle(0xffaa00);
+        }
+        
+        scene.tweens.add({
+            targets: label, scaleX: 1.3, scaleY: 1.3,
+            yoyo: true, duration: 120,
+            onComplete: () => { label.setScale(1); }
+        });
+    });
+
+    scene.events.once('shutdown', () => {
+        scene.events.off('skillExplosionUsed');
+    });
+}
+
+function drawHearts(scene, hp) {
+    if (scene.hearts) scene.hearts.forEach(h => h.destroy());
+    scene.hearts = [];
+    for (let i = 0; i < hp; i++) {
+        scene.hearts.push(scene.add.image(18 + i * 24, 22, 'heart').setScale(1.1).setDepth(22));
+    }
+}
+
+function setupPauseMenu(scene) {
+    scene.input.keyboard.on('keydown-P', () => {
+        scene.scene.pause();
+        scene.scene.launch('PauseScene', { pausedScene: scene.scene.key });
+    });
+}
+
+// -------------------------------------------------------
+// PAUSE SCENE
+// -------------------------------------------------------
+class PauseScene extends Phaser.Scene {
+    constructor() { super('PauseScene'); }
+    create(data) {
+        this.add.rectangle(400, 300, 800, 600, 0x000000, 0.65).setDepth(100);
+        this.add.text(400, 270, '⏸ JOGO PAUSADO', {
+            fontSize: '45px', fill: '#fff', fontStyle: 'bold', stroke: '#000', strokeThickness: 5
+        }).setOrigin(0.5).setDepth(101);
+        this.add.text(400, 330, 'Aperte [P] para continuar', {
+            fontSize: '20px', fill: '#ffccaa', stroke: '#000', strokeThickness: 3
+        }).setOrigin(0.5).setDepth(101);
+
+        this.input.keyboard.on('keydown-P', () => {
+            this.scene.resume(data.pausedScene);
+            this.scene.stop();
+        });
+    }
+}
+
+// -------------------------------------------------------
+// BOOT SCENE
+// -------------------------------------------------------
+class BootScene extends Phaser.Scene {
+    constructor() { super('BootScene'); }
+
+    preload() {
+        this.load.image('cecilia', 'https://raw.githubusercontent.com/rafamarkis964/joguinhofinal/main/cecilia.png');
+        this.load.image('rafael',  'https://raw.githubusercontent.com/rafamarkis964/joguinhofinal/main/rafaelzinho.png');
+        this.load.image('cat',     'https://raw.githubusercontent.com/rafamarkis964/joguinhofinal/main/gatinho.png');
+        this.load.image('enemy',   'https://raw.githubusercontent.com/rafamarkis964/joguinhofinal/main/inimigos.png');
+
+        const g = this.make.graphics({ x:0, y:0, add:false });
+
+        g.fillStyle(0xff2244); g.fillCircle(10,10,10); g.generateTexture('heart',20,20); g.clear();
+        g.fillStyle(0xff2222); g.fillRect(0,0,32,32);
+        g.fillStyle(0x000000); g.fillRect(4,4,24,24);
+        g.fillStyle(0xff6600); g.fillTriangle(16,4, 4,28, 28,28);
+        g.generateTexture('trap',32,32); g.clear();
+
+        g.fillStyle(0x5a2d00); g.fillRect(0,8,64,44);
+        g.fillStyle(0xc84800);
+        g.fillTriangle(0,8,32,-16,64,8);
+        g.fillStyle(0x3a1500); g.fillRect(22,30,20,22);
+        g.fillStyle(0x88cc44); g.fillCircle(32,38,3);
+        g.generateTexture('cathouse',64,52); g.clear();
+
+        g.fillStyle(0x886600);
+        g.fillRect(0,0,14,90); g.fillRect(106,0,14,90); g.fillRect(0,0,120,14);
+        g.fillStyle(0xccaa00); g.fillRect(14,14,92,76);
+        g.fillStyle(0x886600);
+        for(let i=0;i<3;i++) g.fillRect(14+i*30,14,4,76);
+        g.generateTexture('gate',120,90); g.clear();
+
+        g.destroy();
+
+        const bgBar = this.add.rectangle(400,290,404,26,0x222244);
+        const fgBar = this.add.rectangle(200,290,0,22,0xff88cc).setOrigin(0,0.5);
+        this.add.text(400,255,'Carregando...', {fontSize:'22px', fill:'#fff'}).setOrigin(0.5);
+        this.load.on('progress', v => { fgBar.width = 400*v; });
+        this.load.on('complete', () => { bgBar.destroy(); fgBar.destroy(); });
+    }
+
+    create() {
+        this.registry.set('health',5);
+        this.scene.start('MenuScene');
+    }
+}
+
+// -------------------------------------------------------
+// MENU SCENE
+// -------------------------------------------------------
+class MenuScene extends Phaser.Scene {
+    constructor() { super('MenuScene'); }
+    create() {
+        this.add.rectangle(400,300,800,600,0x111133);
+        for(let i=0;i<60;i++){
+            const s=this.add.circle(Phaser.Math.Between(0,800),Phaser.Math.Between(0,600),Phaser.Math.Between(1,3),0xffffff,Phaser.Math.FloatBetween(0.2,0.9));
+            this.tweens.add({targets:s,alpha:0.08,yoyo:true,repeat:-1,duration:Phaser.Math.Between(700,2800)});
+        }
+
+        const title = this.add.text(400,80,'✨ A Jornada da\nPrincesa Cecilia ✨',{
+            fontSize:'40px',fill:'#ffb6c1',align:'center',fontStyle:'bold',stroke:'#660033',strokeThickness:4
+        }).setOrigin(0.5);
+        this.tweens.add({targets:title,y:92,yoyo:true,repeat:-1,duration:2200});
+
+        this.add.text(400,160,'Uma aventura para salvar o Princezo Rafael',{fontSize:'18px',fill:'#ccaaff'}).setOrigin(0.5);
+
+        const cecSc = calcScale(this, 'cecilia', 150, 150);
+        const cecMenu = this.add.image(400, 270, 'cecilia').setScale(cecSc);
+        this.tweens.add({targets:cecMenu, y: 260, yoyo:true, repeat:-1, duration: 1800, ease: 'Sine.easeInOut'});
+
+        const play = this.add.text(400,400,'[ ▶  JOGAR ]',{
+            fontSize:'34px',fill:'#00ff88',stroke:'#004422',strokeThickness:3
+        }).setOrigin(0.5).setInteractive({useHandCursor:true});
+        play.on('pointerover',()=>play.setScale(1.1));
+        play.on('pointerout', ()=>play.setScale(1));
+        play.on('pointerdown',()=>{
+            this.registry.set('health',5);
+            this.registry.set('skillUses', 0);
+            this.scene.start('Phase1Scene');
+        });
+
+        this.add.text(400,480,'WASD = Mover  |  ESPAÇO = Ataque  |  M = Explosão (2x)  |  P = Pausar',{fontSize:'16px',fill:'#aaaaaa'}).setOrigin(0.5);
+    }
+}
+
+// -------------------------------------------------------
+// PHASE 1 — CAT RESCUE
+// -------------------------------------------------------
+class Phase1Scene extends Phaser.Scene {
+    constructor() { super('Phase1Scene'); }
+
+    create() {
+        this.add.rectangle(400,300,800,600,0x1a4a1a);
+        for(let x=0;x<800;x+=80) for(let y=0;y<600;y+=80){
+            const sh=(Math.floor(x/80)+Math.floor(y/80))%2===0?0x1e5c1e:0x1a4a1a;
+            this.add.rectangle(x+40,y+40,80,80,sh);
+        }
+
+        this.catsDelivered = 0;
+        this.carrying      = false;
+        this.catBeingCarried = null;
+        this.portalSpawned = false; 
+
+        this.player = new Player(this,400,500);
+
+        this.walls = this.physics.add.staticGroup();
+        
+        const wallData = [
+            [200,250,180,30], [500,320,200,30], [350,150,30,180],
+            [650,450,30,150], [100,400,120,30], [300,460,30,150], [500,100,30,120],
+        ];
+        wallData.forEach(w => {
+            const wall = this.add.rectangle(w[0],w[1],w[2],w[3],0x555555);
+            this.physics.add.existing(wall, true);
+            this.walls.add(wall);
+        });
+
+        this.enemiesGroup = this.add.group({runChildUpdate:true});
+
+        this.physics.add.collider(this.player, this.walls);
+        this.physics.add.collider(this.enemiesGroup, this.walls);
+        this.player.setDepth(10);
+
+        this.cathouse = this.physics.add.staticSprite(700,100,'cathouse').setScale(1.3);
+        this.cathouse.refreshBody();
+        this.add.text(700,56,'🏠 Casinha',{fontSize:'13px',fill:'#fff',stroke:'#000',strokeThickness:2}).setOrigin(0.5).setDepth(12);
+
+        const catSc = calcScale(this,'cat',24,24);
+        this.cats = this.physics.add.staticGroup();
+        [{x:100,y:200},{x:300,y:130},{x:550,y:200},{x:160,y:480},{x:620,y:420}].forEach(pos=>{
+            const c = this.cats.create(pos.x,pos.y,'cat');
+            c.setScale(catSc);
+            c.refreshBody();
+            c.delivered = false;
+        });
+
+        for(let i=0;i<20;i++){
+            const e=new Enemy(this, Phaser.Math.Between(100,700), Phaser.Math.Between(150,450), 1, 55, 0x44ff44);
+            e.target=this.player;
+            this.enemiesGroup.add(e);
+        }
+
+        this.uiCats   = this.add.text(10,40,'Gatinhos: 0/5',{fontSize:'20px',fill:'#ffff00',stroke:'#000',strokeThickness:3}).setDepth(22);
+        this.uiStatus = this.add.text(400,10,'Resgate os gatinhos e leve à casinha!',{fontSize:'15px',fill:'#fff',stroke:'#000',strokeThickness:2}).setOrigin(0.5,0).setDepth(22);
+        
+        drawHearts(this, this.registry.get('health'));
+        
+        makeAttackUI(this,577);
+        makeSkillUI(this,556); 
+        setupPauseMenu(this);
+
+        this.physics.add.overlap(this.player,this.cats,this.tryPickCat,null,this);
+        this.physics.add.collider(this.player,this.enemiesGroup,()=>this.player.takeDamage());
+        
+        this.events.on('playerAttack',hitbox=>{
+            this.enemiesGroup.getChildren().forEach(e => {
+                if(e.active && this.physics.overlap(hitbox, e)) e.takeDamage(1);
+            });
+        });
+        
+        this.events.on('healthChanged', () => drawHearts(this, this.registry.get('health')), this);
+        
+        this.events.on('explosionSkill', (px, py, radius, damage, force) => {
+            const enemies = this.enemiesGroup ? this.enemiesGroup.getChildren() : [];
+            enemies.forEach(e => {
+                if (!e.active) return;
+                const dist = Phaser.Math.Distance.Between(px, py, e.x, e.y);
+                if (dist <= radius) {
+                    if (typeof e.takeDamage === 'function') e.takeDamage(damage);
+                    if (e.active && e.body) {
+                        const angle = Phaser.Math.Angle.Between(px, py, e.x, e.y);
+                        e.setVelocity(Math.cos(angle) * force, Math.sin(angle) * force);
+                        if (e.scene) {
+                            e.scene.time.delayedCall(300, () => {
+                                if (e.active && e.body) e.setVelocity(0, 0);
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        this.events.once('shutdown', () => {
+            this.events.off('healthChanged');
+            this.events.off('playerAttack');
+            this.events.off('explosionSkill');
+        });
+    }
+
+    tryPickCat(player,cat) {
+        if(cat.delivered||this.carrying) return;
+        cat.disableBody(true,false);
+        this.carrying = true;
+        this.catBeingCarried = cat;
+        player.carryingCat = cat;
+        this.uiStatus.setText('🐱 Leve o gatinho à casinha!').setFill('#ffff88');
+    }
+
+    tryDeliver() {
+        if(!this.carrying||!this.catBeingCarried) return;
+        const dist = Phaser.Math.Distance.Between(this.player.x,this.player.y,this.cathouse.x,this.cathouse.y);
+        if(dist<72){
+            this.catBeingCarried.delivered=true;
+            this.catBeingCarried.setVisible(false);
+            this.player.carryingCat=null;
+            this.carrying=false;
+            this.catBeingCarried=null;
+            this.catsDelivered++;
+            this.uiCats.setText(`Gatinhos: ${this.catsDelivered}/5`);
+
+            if(this.catsDelivered>=5){
+                this.uiStatus.setText('🌟 Todos salvos! Vá ao portal!').setFill('#00ff88');
+                this.time.delayedCall(600,()=>this.spawnPortal());
+            } else {
+                this.uiStatus.setText(`Resgatados: ${this.catsDelivered}/5 — busque o próximo!`).setFill('#aaffaa');
+            }
+        }
+    }
+
+    spawnPortal() {
+        if (this.portalSpawned) return; 
+        this.portalSpawned = true;
+        const pg=this.add.circle(400,50,32,0xaa00ff,0.9).setDepth(15);
+        this.tweens.add({targets:pg,scaleX:1.35,scaleY:1.35,yoyo:true,repeat:-1,duration:600});
+        const pz=this.add.zone(400,50,80,80).setDepth(15);
+        this.physics.add.existing(pz);
+        this.physics.add.overlap(this.player,pz,()=>this.scene.start('Phase2Scene'));
+        this.add.text(400,14,'▲ PORTAL ▲',{fontSize:'14px',fill:'#cc88ff',stroke:'#000',strokeThickness:2}).setOrigin(0.5).setDepth(15);
+    }
+
+    update(time) {
+        this.player.update(time);
+        if(this.carrying) this.tryDeliver();
+    }
+}
+
+// -------------------------------------------------------
+// PHASE 2 — CROSSING
+// -------------------------------------------------------
+class Phase2Scene extends Phaser.Scene {
+    constructor() { super('Phase2Scene'); }
+
+    create() {
+        this.add.rectangle(400,300,800,600,0x2a2a2a);
+        this.add.rectangle(400,562,800,76,0x666666);
+        this.add.rectangle(400,38, 800,76,0x666666);
+        for(let x=0;x<800;x+=80){
+            this.add.rectangle(x+40,200,44,10,0xffffff,0.45);
+            this.add.rectangle(x+40,300,44,10,0xffffff,0.45);
+            this.add.rectangle(x+40,400,44,10,0xffffff,0.45);
+        }
+
+        this.catsDelivered   = 0;
+        this.carrying        = false;
+        this.catBeingCarried = null;
+        this.trapsMoved      = false;
+        this.trapCooldown    = false; 
+
+        this.player = new Player(this,400,550);
+        this.player.setDepth(10);
+
+        const catSc = calcScale(this,'cat',24,24);
+        this.cats = this.physics.add.staticGroup();
+        [{x:100,y:548},{x:220,y:548},{x:400,y:548},{x:580,y:548},{x:700,y:548}].forEach(pos=>{
+            const c=this.cats.create(pos.x,pos.y,'cat');
+            c.setScale(catSc); c.refreshBody(); c.delivered=false; c.startX=pos.x; c.startY=pos.y;
+        });
+
+        this.add.rectangle(400,38,800,76,0x00aa44,0.22);
+        this.add.text(400,38,'🏠 Destino dos Gatinhos',{fontSize:'15px',fill:'#00ff88'}).setOrigin(0.5);
+
+        this.traps = this.physics.add.staticGroup();
+        for(let i = 0; i < 40; i++) {
+            let trap = this.traps.create(Phaser.Math.Between(30, 770), Phaser.Math.Between(110, 490), 'trap');
+            trap.setVisible(false);
+            trap.body.setSize(20, 20);
+        }
+
+        this.uiCats  =this.add.text(10,40,'Gatinhos: 0/5',{fontSize:'20px',fill:'#ffff00',stroke:'#000',strokeThickness:3}).setDepth(22);
+        this.uiStatus=this.add.text(400,8,'Desvie das armadilhas invisíveis!',{fontSize:'14px',fill:'#fff',stroke:'#000',strokeThickness:2}).setOrigin(0.5,0).setDepth(22);
+        
+        drawHearts(this,this.registry.get('health'));
+        
+        makeAttackUI(this,578);
+        makeSkillUI(this,557);
+        setupPauseMenu(this);
+
+        this.physics.add.overlap(this.player,this.cats,this.tryPickCat,null,this);
+        this.physics.add.overlap(this.player,this.traps,this.hitTrap,null,this);
+        
+        this.events.on('healthChanged', () => drawHearts(this, this.registry.get('health')), this);
+        
+        this.events.on('explosionSkill', (px, py, radius, damage, force) => {
+            const enemies = this.enemiesGroup ? this.enemiesGroup.getChildren() : [];
+            enemies.forEach(e => {
+                if (!e.active) return;
+                const dist = Phaser.Math.Distance.Between(px, py, e.x, e.y);
+                if (dist <= radius) {
+                    if (typeof e.takeDamage === 'function') e.takeDamage(damage);
+                    if (e.active && e.body) {
+                        const angle = Phaser.Math.Angle.Between(px, py, e.x, e.y);
+                        e.setVelocity(Math.cos(angle) * force, Math.sin(angle) * force);
+                        if (e.scene) {
+                            e.scene.time.delayedCall(300, () => {
+                                if (e.active && e.body) e.setVelocity(0, 0);
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        this.events.once('shutdown', () => {
+            this.events.off('healthChanged');
+            this.events.off('explosionSkill');
+        });
+    }
+
+    tryPickCat(player,cat){
+        if(cat.delivered||this.carrying) return;
+        cat.disableBody(true,false); cat.setAlpha(0.55);
+        this.carrying=true; this.catBeingCarried=cat; player.carryingCat=cat;
+        this.uiStatus.setText('🐱 Atravessa com cuidado!').setFill('#ffff88');
+    }
+
+    hitTrap(player, trap){
+        if (trap.visible) return;
+        if (this.trapCooldown) return;
+        this.trapCooldown = true;
+        this.time.delayedCall(500, () => { this.trapCooldown = false; });
+
+        trap.setVisible(true);
+        this.cameras.main.flash(200, 255, 80, 0);
+
+        if (this.carrying && this.catBeingCarried) {
+            this.catBeingCarried.enableBody(
+                true,
+                this.catBeingCarried.startX,
+                this.catBeingCarried.startY,
+                true, true
+            );
+            this.catBeingCarried.setAlpha(1);
+            this.catBeingCarried.delivered = false;
+            this.player.carryingCat = null;
+            this.carrying = false;
+            this.catBeingCarried = null;
+            this.uiStatus.setText('🐱 O gatinho fugiu! Tente de novo!').setFill('#ffaaaa');
+        } else {
+            this.uiStatus.setText('⚠ Armadilha! Volte ao início!').setFill('#ffaaaa');
+        }
+
+        this.player.setPosition(400, 550);
+
+        this.time.delayedCall(1500, () => {
+            if (trap && trap.active) trap.setVisible(false);
+        });
+    }
+
+    tryDeliver(){
+        if(!this.carrying||!this.catBeingCarried) return;
+        if(this.player.y<82){
+            this.catBeingCarried.delivered=true; this.catBeingCarried.setVisible(false);
+            this.player.carryingCat=null; this.carrying=false; this.catBeingCarried=null;
+            this.catsDelivered++;
+            this.uiCats.setText(`Gatinhos: ${this.catsDelivered}/5`);
+            this.player.setPosition(400,550);
+
+            if(this.catsDelivered === 3 && !this.trapsMoved) {
+                this.trapsMoved = true;
+                this.cameras.main.flash(400, 255, 150, 0); 
+                this.traps.getChildren().forEach(trap => {
+                    trap.setPosition(Phaser.Math.Between(30, 770), Phaser.Math.Between(110, 490));
+                    trap.setVisible(false);
+                    trap.body.updateFromGameObject(); 
+                });
+                const aviso = this.add.text(400, 300, '⚠ AS ARMADILHAS MUDARAM DE LUGAR! ⚠', {
+                    fontSize: '26px', fill: '#ff5500', backgroundColor: '#000000dd', padding: {x:10, y:10}
+                }).setOrigin(0.5).setDepth(50);
+                this.tweens.add({targets: aviso, alpha: 0, delay: 2000, duration: 500, onComplete: () => aviso.destroy()});
+                this.uiStatus.setText('Cuidado! Novas posições perigosas!').setFill('#ff8800');
+            } 
+            else if(this.catsDelivered>=5){
+                this.uiStatus.setText('✨ Todos entregues! Carregando fase 3...').setFill('#00ff88');
+                this.time.delayedCall(1500,()=>this.scene.start('Phase3Scene'));
+            } else if (this.catsDelivered !== 3) {
+                this.uiStatus.setText(`${this.catsDelivered}/5 entregues. Busca o próximo!`).setFill('#aaffaa');
+            }
+        }
+    }
+
+    update(time){
+        this.player.update(time);
+        if(this.carrying) this.tryDeliver();
+    }
+}
+
+// -------------------------------------------------------
+// PHASE 3 — ALIEN INVASION
+// -------------------------------------------------------
+class Phase3Scene extends Phaser.Scene {
+    constructor() { super('Phase3Scene'); }
+
+    create() {
+        this.add.rectangle(400,300,800,600,0x08081c);
+        this.add.rectangle(400,572,800,56,0x12124a);
+        this.gateImg  = this.add.image(400,55,'gate').setDepth(8);
+        this.gateBody = this.physics.add.staticImage(400,55,'gate').setVisible(false); this.gateBody.refreshBody();
+        const rafSc = calcScale(this,'rafael',48,48);
+        this.rafaelImg = this.add.image(400,48,'rafael').setScale(rafSc).setAlpha(0.45).setDepth(7);
+
+        this.round = 0; this.gateOpen = false; this.bossSpawned = false; this.bossDefeated = false; this._transitioning = false;
+        this.ROUND1_TOTAL = 35; this.ROUND2_TOTAL = 50; this.spawnedCount = 0;
+
+        this.player = new Player(this,400,510); this.player.setDepth(10);
+        this.enemiesGroup = this.add.group({runChildUpdate:true});
+
+        this.uiEnemies = this.add.text(10,40,'',{fontSize:'18px',fill:'#ff8888',stroke:'#000',strokeThickness:3}).setDepth(22);
+        this.uiRound   = this.add.text(790,40,'',{fontSize:'18px',fill:'#ffcc00',stroke:'#000',strokeThickness:2}).setOrigin(1,0).setDepth(22);
+        this.progressBar = this.add.rectangle(200,592,0,8,0x44ffaa,1).setOrigin(0,0.5).setDepth(23);
+
+        drawHearts(this,this.registry.get('health'));
+        
+        makeAttackUI(this,574);
+        makeSkillUI(this,553);
+        setupPauseMenu(this);
+
+        this.physics.add.collider(this.player,this.gateBody);
+        this.physics.add.collider(this.player,this.enemiesGroup,()=>this.player.takeDamage());
+        
+        this.events.on('playerAttack',hitbox=>{
+            this.enemiesGroup.getChildren().forEach(e=>{ if(e.active && this.physics.overlap(hitbox,e)) e.takeDamage(1); });
+            if(this.boss && this.boss.active && this.physics.overlap(hitbox,this.boss)) this.boss.takeDamage(1);
+        });
+        
+        this.events.on('healthChanged', () => drawHearts(this, this.registry.get('health')), this);
+        this.events.on('bossSummon',this.onBossSummon,this);
+        this.events.on('bossDefeated',this.onBossDefeated,this);
+        
+        this.events.on('explosionSkill', (px, py, radius, damage, force) => {
+            const enemies = this.enemiesGroup ? this.enemiesGroup.getChildren() : [];
+            enemies.forEach(e => {
+                if (!e.active) return;
+                const dist = Phaser.Math.Distance.Between(px, py, e.x, e.y);
+                if (dist <= radius) {
+                    if (typeof e.takeDamage === 'function') e.takeDamage(damage);
+                    if (e.active && e.body) {
+                        const angle = Phaser.Math.Angle.Between(px, py, e.x, e.y);
+                        e.setVelocity(Math.cos(angle) * force, Math.sin(angle) * force);
+                        if (e.scene) {
+                            e.scene.time.delayedCall(300, () => {
+                                if (e.active && e.body) e.setVelocity(0, 0);
+                            });
+                        }
+                    }
+                }
+            });
+            
+            if (this.boss && this.boss.active) {
+                const dist = Phaser.Math.Distance.Between(px, py, this.boss.x, this.boss.y);
+                if (dist <= radius) {
+                    this.boss.takeDamage(damage);
+                    if (this.boss.active && this.boss.body) {
+                        const angle = Phaser.Math.Angle.Between(px, py, this.boss.x, this.boss.y);
+                        this.boss.setVelocity(Math.cos(angle) * force * 0.5, Math.sin(angle) * force * 0.5);
+                        this.time.delayedCall(400, () => {
+                            if (this.boss && this.boss.active && this.boss.body) this.boss.setVelocity(0, 0);
+                        });
+                    }
+                }
+            }
+        });
+
+        this.events.once('shutdown', () => {
+            this.events.off('healthChanged');
+            this.events.off('playerAttack');
+            this.events.off('bossSummon');
+            this.events.off('bossDefeated');
+            this.events.off('explosionSkill');
+        });
+
+        this.time.delayedCall(400,()=>this.startRound1());
+    }
+
+    startRound1() {
+        this.round = 1; this.spawnedCount = 0; this.uiRound.setText('Rodada 1');
+        this._scheduleSpawns(this.ROUND1_TOTAL, 5, 3000, 1);
+    }
+    startRound2() {
+        this.round = 2; this.spawnedCount = 0; this._transitioning = false; this.uiRound.setText('Rodada 2');
+        this.time.delayedCall(1000,()=>this._scheduleSpawns(this.ROUND2_TOTAL, 5, 2800, 2));
+    }
+
+    _scheduleSpawns(total, groupSize, interval, roundNum) {
+        let totalSpawned = 0;
+        const doSpawn = () => {
+            if (!this.scene.isActive('Phase3Scene')) return;
+            if (totalSpawned >= total) return;
+            const batch = Math.min(groupSize, total - totalSpawned);
+            for (let i = 0; i < batch; i++) {
+                this.time.delayedCall(i * 180, () => {
+                    if (!this.scene.isActive('Phase3Scene')) return;
+                    const e = new Enemy(
+                        this,
+                        Phaser.Math.Between(60, 740),
+                        Phaser.Math.Between(130, 480),
+                        roundNum === 1 ? 1 : 3,
+                        roundNum === 1 ? 58 : 90,
+                        roundNum === 1 ? 0x44ddff : 0xff5500
+                    );
+                    e.target = this.player;
+                    this.enemiesGroup.add(e);
+                    this.spawnedCount++;
+                });
+            }
+            totalSpawned += batch;
+        };
+        
+        doSpawn();
+        if (totalSpawned < total) {
+            const repeats = Math.ceil(total / groupSize) - 1;
+            this.spawnTimer = this.time.addEvent({
+                delay: interval,
+                repeat: repeats,
+                callbackScope: this,
+                callback: doSpawn
+            });
+        }
+    }
+
+    onBossSummon() {
+        for(let i=0;i<4;i++){
+            this.time.delayedCall(i*120,()=>{
+                if(!this.scene.isActive('Phase3Scene')) return;
+                const e=new Enemy(this,Phaser.Math.Between(80,720),Phaser.Math.Between(130,460),2,70,0xaa00ff);
+                e.target=this.player; this.enemiesGroup.add(e);
+            });
+        }
+    }
+
+    onBossDefeated(){
+        this.bossDefeated = true;
+        this.time.delayedCall(1500,()=>this.openGate());
+    }
+
+    spawnBoss() {
+        if(this.bossSpawned) return;
+        this.bossSpawned = true;
+        this.time.delayedCall(1200,()=>{
+            if(!this.scene.isActive('Phase3Scene')) return;
+            this.boss = new BossEnemy(this,400,250); this.boss.target = this.player; this.enemiesGroup.add(this.boss);
+            this.physics.add.overlap(this.player, this.boss.bossProjectiles, (pl, proj)=>{ proj.destroy(); pl.takeDamage(); });
+            this.physics.add.collider(this.player,this.boss,()=>this.player.takeDamage());
+        });
+    }
+
+    openGate() {
+        if (this.gateOpen) return;
+        this.gateOpen = true;
+
+        this.tweens.add({
+            targets: this.gateImg,
+            y: -90,
+            duration: 1200,
+            ease: 'Back.Out',
+            onComplete: () => { if (this.gateImg && this.gateImg.active) this.gateImg.destroy(); }
+        });
+
+        this.gateBody.destroy();
+        this.rafaelImg.setAlpha(1);
+
+        const zone = this.add.zone(400, 50, 130, 90).setDepth(5);
+        this.physics.add.existing(zone);
+
+        let transitioning = false;
+
+        this.physics.add.overlap(this.player, zone, () => {
+            if (transitioning) return;
+            transitioning = true;
+            this.time.delayedCall(50, () => {
+                if (zone && zone.active) zone.destroy();
+                this.scene.start('VictoryScene');
+            });
+        });
+    }
+
+    update(time) {
+        this.player.update(time);
+        const alive = this.enemiesGroup.countActive();
+        let total = this.round === 1 ? this.ROUND1_TOTAL : (this.round === 2 && !this.bossSpawned ? this.ROUND2_TOTAL : 0);
+        let killed = total - Math.max(0, alive);
+
+        if(total > 0) {
+            this.progressBar.width = 400 * Math.min(1, Math.max(0, killed) / total);
+        }
+        if(this.bossSpawned) this.progressBar.setVisible(false);
+
+        if(!this.bossDefeated) this.uiEnemies.setText(this.boss && this.boss.active ? `👑 Rei HP: ${this.boss.hp}` : `👾 Inimigos: ${alive}`);
+
+        if(alive <= 0 && !this._transitioning && this.round > 0){
+            this._transitioning = true;
+            if(this.round === 1) this.time.delayedCall(1000,()=>this.startRound2());
+            else if(this.round === 2 && !this.bossSpawned) this.time.delayedCall(1000,()=>this.spawnBoss());
+        }
+    }
+}
+
+// -------------------------------------------------------
+// GAME OVER & VICTORY
+// -------------------------------------------------------
+class GameOverScene extends Phaser.Scene {
+    constructor() { super('GameOverScene'); }
+    create() {
+        this.add.rectangle(400,300,800,600,0x1a0000);
+        this.add.text(400,210,'💀 GAME OVER',{ fontSize:'62px',fill:'#ff2222',fontStyle:'bold' }).setOrigin(0.5);
+        
+        const scene = this.registry.get('diedInScene') || 'Fase 1';
+        const sceneNames = { Phase1Scene: 'Fase 1', Phase2Scene: 'Fase 2', Phase3Scene: 'Fase 3' };
+        const displayName = sceneNames[scene] || scene;
+        this.add.text(400, 290, `Você caiu na ${displayName}`, { fontSize: '22px', fill: '#ff8888' }).setOrigin(0.5);
+
+        const btn=this.add.text(400,380,'[ TENTAR NOVAMENTE ]',{ fontSize:'28px',fill:'#00ff88' }).setOrigin(0.5).setInteractive({useHandCursor:true});
+        btn.on('pointerdown',()=>{ 
+            this.registry.set('health',5); 
+            this.registry.set('skillUses', 0); 
+            this.scene.start('MenuScene'); 
+        });
+    }
+}
+
+class VictoryScene extends Phaser.Scene {
+    constructor() { super('VictoryScene'); }
+
+    create() {
+        this.add.rectangle(400, 300, 800, 600, 0x060614);
+
+        for (let i = 0; i < 80; i++) {
+            const s = this.add.circle(
+                Phaser.Math.Between(0, 800),
+                Phaser.Math.Between(0, 600),
+                Phaser.Math.Between(1, 3),
+                0xffffff,
+                Phaser.Math.FloatBetween(0.2, 0.9)
+            ).setDepth(0);
+            this.tweens.add({
+                targets: s, alpha: 0.05,
+                yoyo: true, repeat: -1,
+                duration: Phaser.Math.Between(600, 2500)
+            });
+        }
+
+        const cecSc = calcScale(this, 'cecilia', 80, 80);
+        const rafSc = calcScale(this, 'rafael', 80, 80);
+        const cecImg = this.add.image(305, 380, 'cecilia').setScale(cecSc).setAlpha(0).setDepth(2);
+        const rafImg = this.add.image(495, 380, 'rafael').setScale(rafSc).setFlipX(true).setAlpha(0).setDepth(2);
+
+        for (let i = 0; i < 12; i++) {
+            this.time.delayedCall(i * 300, () => {
+                const hx = Phaser.Math.Between(60, 740);
+                const heart = this.add.text(hx, -20, '❤️', { fontSize: '18px' }).setDepth(1).setAlpha(0.7);
+                this.tweens.add({
+                    targets: heart,
+                    y: 640,
+                    alpha: 0,
+                    duration: Phaser.Math.Between(2500, 4500),
+                    ease: 'Linear',
+                    onComplete: () => heart.destroy()
+                });
+            });
+        }
+
+        const linhas = [
+            { text: '🌟 Parabéns, Princesa Cecília! 🌟',   y:  68, size: '28px', color: '#ffe066', delay:  300 },
+            { text: 'Você chegou ao fim desta jornada incrível!', y: 110, size: '17px', color: '#ffccee', delay:  700 },
+            { text: 'Sua coragem iluminou os momentos mais difíceis,', y: 142, size: '15px', color: '#ffddee', delay: 1000 },
+            { text: 'sua bondade conquistou aliados pelo caminho', y: 164, size: '15px', color: '#ffddee', delay: 1200 },
+            { text: 'e sua determinação fez o impossível parecer fácil.', y: 186, size: '15px', color: '#ffddee', delay: 1400 },
+            { text: 'Nunca se esqueça: você é mais forte do que imagina,', y: 222, size: '14px', color: '#ccaaff', delay: 1700 },
+            { text: 'mais inteligente do que acredita', y: 242, size: '14px', color: '#ccaaff', delay: 1900 },
+            { text: 'e mais especial do que qualquer tesouro deste reino.', y: 262, size: '14px', color: '#ccaaff', delay: 2100 },
+            { text: 'Hoje você não salvou apenas o reino...', y: 298, size: '15px', color: '#aaffcc', delay: 2400 },
+            { text: 'você inspirou todos que cruzaram seu caminho.', y: 320, size: '15px', color: '#aaffcc', delay: 2600 },
+            { text: 'Obrigada por ser exatamente quem você é.', y: 356, size: '16px', color: '#ffb6c1', delay: 2900 },
+            { text: 'Você é incrível, Princesa Cecília.', y: 382, size: '17px', color: '#ff88aa', delay: 3200 },
+            { text: 'te amo mil milhões ❤️',               y: 412, size: '22px', color: '#ff6699', delay: 3600 },
+        ];
+
+        linhas.forEach(l => {
+            const t = this.add.text(400, l.y, l.text, {
+                fontSize: l.size,
+                fill: l.color,
+                stroke: '#000',
+                strokeThickness: 2,
+                align: 'center',
+                wordWrap: { width: 720 }
+            }).setOrigin(0.5).setDepth(3).setAlpha(0);
+
+            this.time.delayedCall(l.delay, () => {
+                this.tweens.add({ targets: t, alpha: 1, duration: 500, ease: 'Sine.easeIn' });
+            });
+        });
+
+        const fim = this.add.text(400, 448, 'Fim.', {
+            fontSize: '38px', fill: '#ffe066',
+            fontStyle: 'bold', stroke: '#660033', strokeThickness: 4
+        }).setOrigin(0.5).setDepth(3).setAlpha(0);
+        
+        this.time.delayedCall(4200, () => {
+            this.tweens.add({ targets: fim, alpha: 1, duration: 700 });
+        });
+
+        this.time.delayedCall(4200, () => {
+            this.tweens.add({ targets: [cecImg, rafImg], alpha: 1, duration: 800 });
+            this.tweens.add({
+                targets: [cecImg, rafImg],
+                y: '-=8', yoyo: true, repeat: -1, duration: 1600,
+                ease: 'Sine.easeInOut', delay: 900
+            });
+        });
+
+        const btn = this.add.text(400, 566, '[ JOGAR NOVAMENTE ]', {
+            fontSize: '20px', fill: '#00ff88',
+            stroke: '#004422', strokeThickness: 2
+        }).setOrigin(0.5).setDepth(3).setAlpha(0)
+          .setInteractive({ useHandCursor: true });
+
+        btn.on('pointerover', () => btn.setFill('#aaffcc'));
+        btn.on('pointerout',  () => btn.setFill('#00ff88'));
+        btn.on('pointerdown', () => {
+            this.registry.set('health', 5);
+            this.registry.set('skillUses', 0);
+            this.scene.start('MenuScene');
+        });
+
+        this.time.delayedCall(4800, () => {
+            this.tweens.add({ targets: btn, alpha: 1, duration: 600 });
+        });
+    }
+}
+
+// -------------------------------------------------------
+// GAME CONFIG
+// -------------------------------------------------------
+const config = {
+    type: Phaser.AUTO,
+    width: 800,
+    height: 600,
+    parent: 'game-container',
+    pixelArt: false,
+    backgroundColor: '#0d0d1e',
+    physics: { default: 'arcade', arcade: { gravity:{ y:0 }, debug: false } },
+    scene: [BootScene, MenuScene, Phase1Scene, Phase2Scene, Phase3Scene, PauseScene, GameOverScene, VictoryScene]
+};
+const game = new Phaser.Game(config);
+</script>
+</body>
+</html>
